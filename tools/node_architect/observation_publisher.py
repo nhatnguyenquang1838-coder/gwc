@@ -221,8 +221,9 @@ def _publish_event(
     source_id: str,
     delivery_generation: int = 1,
     destination_policy: Mapping[str, Any] | None = None,
+    drain_inline: bool = True,
 ) -> dict[str, Any]:
-    """Persist the event, then drain the oldest ready event(s) for all runs."""
+    """Persist the event and optionally drain delivery for synchronous callers."""
     event_payload_digest = observation_event_digest(event)
     policy = dict(destination_policy or _default_policy(endpoint))
     delivery_outbox.init_store(outbox_path)
@@ -245,14 +246,16 @@ def _publish_event(
         if str(exc) != "DELIVERY_IDENTITY_ALREADY_ENQUEUED":
             raise
 
-    drain = drain_observation_outbox(
-        outbox_path=outbox_path,
-        endpoint=endpoint,
-        machine_secret=machine_secret,
-        key_id=key_id,
-        source_id=source_id,
-        worker_id=worker_id,
-    )
+    drain = None
+    if drain_inline:
+        drain = drain_observation_outbox(
+            outbox_path=outbox_path,
+            endpoint=endpoint,
+            machine_secret=machine_secret,
+            key_id=key_id,
+            source_id=source_id,
+            worker_id=worker_id,
+        )
     row = delivery_outbox.get_record(
         outbox_path,
         projection_target=PROJECTION_TARGET,
@@ -287,8 +290,9 @@ def publish_run_state(
     node_id: str | None = None,
     delivery_generation: int = 1,
     destination_policy: Mapping[str, Any] | None = None,
+    drain_inline: bool = True,
 ) -> dict[str, Any]:
-    """Deliver one canonical RunStateRecord without blocking the GWC lifecycle."""
+    """Persist a source record and optionally deliver it inline."""
     event = build_observation_event(
         run_state,
         source_repository=source_repository,
@@ -306,6 +310,7 @@ def publish_run_state(
         source_id=source_id,
         delivery_generation=delivery_generation,
         destination_policy=destination_policy,
+        drain_inline=drain_inline,
     )
 
 
@@ -323,6 +328,7 @@ def publish_controller_decision(
     source_id: str,
     node_id: str | None = None,
     emitted_at: str | None = None,
+    drain_inline: bool = True,
 ) -> dict[str, Any]:
     """Project one already-validated native Controller transition."""
     event = build_controller_decision_observation_event(
@@ -341,6 +347,7 @@ def publish_controller_decision(
         key_id=key_id,
         worker_id=worker_id,
         source_id=source_id,
+        drain_inline=drain_inline,
     )
 
 
@@ -419,6 +426,7 @@ def observe_run_state_from_env(
             worker_id="dwo-observer:" + str(run_state.get("run_id", "unknown")),
             source_id=values["source_id"],
             node_id=node_id,
+            drain_inline=False,
         )
     except Exception as exc:
         return {
@@ -464,6 +472,7 @@ def observe_controller_decision_from_env(
             worker_id="dwo-observer:" + str(decision.get("decision_subject", {}).get("run_id", "unknown")),
             source_id=values["source_id"],
             node_id=node_id,
+            drain_inline=False,
         )
     except Exception as exc:
         return {

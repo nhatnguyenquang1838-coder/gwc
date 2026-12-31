@@ -170,3 +170,77 @@ def test_controller_projection_preserves_kernel_outcome(gate, current_state, act
     assert event["runtime"]["state"] == expected
     assert event["outcome"] == expected
     assert event["authority_ref"] is None
+
+
+def test_runtime_enqueue_returns_before_send_and_worker_retries_in_order(tmp_path, monkeypatch):
+    from tools.node_architect import delivery_outbox
+    from tools.node_architect.dwo_observation_transport import ack_signature, build_request
+
+    secret = "x" * 32
+    config = {
+        "GWC_DWO_OBSERVATION_ENDPOINT": "https://dwo.invalid/ingest",
+        "GWC_DWO_MACHINE_SECRET": secret,
+        "GWC_DWO_KEY_ID": "test-key",
+        "GWC_DWO_SOURCE_ID": "test-source",
+        "GWC_DWO_OUTBOX_PATH": str(tmp_path / "restart.sqlite"),
+    }
+    for key, value in config.items():
+        monkeypatch.setenv(key, value)
+    attempts = []
+    committed = {}
+
+    def receiver(_endpoint, *, event, delivery_generation, **_kwargs):
+        attempts.append(event["sequence"])
+        ordinal = committed.setdefault(event["event_id"], len(committed) + 1)
+        if len(attempts) == 1:
+            raise observation_publisher.DwoTransportError("lost ACK after commit")
+        _, request, payload = build_request(event, delivery_generation=delivery_generation)
+        ack = {
+            "destination_id": observation_publisher.DESTINATION_ID,
+            "event_source": observation_publisher.EVENT_SOURCE,
+            "event_id": event["event_id"],
+            "delivery_generation": delivery_generation,
+            "request_digest": request,
+            "payload_digest": payload,
+            "created": int(delivery_outbox._now()),
+            "raw_event_id": ordinal,
+            "projection_ordinal": ordinal,
+            "status": "COMMITTED",
+        }
+        ack["signature_proof"] = ack_signature(secret, ack)
+        return ack, request, payload
+
+    monkeypatch.setattr(observation_publisher, "send_event", receiver)
+    first = _decision()
+    second = _decision(gate="UR.G1")
+    successor = second["successor_run_state"]
+    successor["sequence"] = 3
+    successor["state_digest"] = canonical_digest({k: v for k, v in successor.items() if k != "state_digest"})
+    transition = second["transition_receipt"]
+    transition["transition_ref"] = "R2:transition:2-3"
+    transition["post_state"] = {"sequence": 3, "state_digest": successor["state_digest"]}
+    transition["transition_digest"] = canonical_digest({k: v for k, v in transition.items() if k != "transition_digest"})
+
+    for decision in (first, second):
+        result = observation_publisher.observe_controller_decision_from_env(
+            decision=decision,
+            runtime_plan={"source_binding": {"repository": "x/y", "pre_head_sha": "2" * 40}},
+            runtime_epoch="UNIVERSAL_V2_DEVELOPMENT",
+            node_id="q0.qualification-campaign",
+        )
+        assert result["status"] == "QUEUED"
+        assert result["outbox"]["state"] == delivery_outbox.PENDING
+    assert not attempts
+
+    # The standalone worker reopens the same SQLite store. A lost ACK leaves the first event retryable.
+    tick = observation_publisher.drain_observation_outbox_from_env()
+    assert [result["status"] for result in tick["results"]] == ["RETRY_SCHEDULED"]
+    assert observation_publisher.drain_observation_outbox_from_env()["status"] == "IDLE"
+
+    clock = tick["results"][0]["outbox"]["next_attempt_at"] + 0.01
+    monkeypatch.setattr(delivery_outbox, "_now", lambda: clock)
+    tick = observation_publisher.drain_observation_outbox_from_env()
+    assert [result["status"] for result in tick["results"]] == ["DELIVERED", "DELIVERED"], tick["results"]
+    assert attempts == [2, 2, 3]
+    assert list(committed.values()) == [1, 2]
+    assert observation_publisher.drain_observation_outbox_from_env()["status"] == "IDLE"
