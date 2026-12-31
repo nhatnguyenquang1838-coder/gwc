@@ -11,6 +11,8 @@ import re
 from typing import Any, Mapping
 
 from tools.node_architect.canonical_digest.reference_canonicalizer import canonical_json_bytes
+from tools.node_architect.universal_run_kernel import UNIVERSAL_PROFILE
+from tools.node_architect.universal_run_lifecycle import LifecycleStateMachineError, evaluate_transition
 from tools.node_architect.universal_run_state import verify_run_state_record
 
 SCHEMA_ID = "gwc.observation-event/v2"
@@ -37,14 +39,23 @@ def build_observation_event(
     authority_ref: str | None = None,
     extra_evidence_refs: list[str] | None = None,
 ) -> dict[str, Any]:
-    if not verify_run_state_record(run_state):
-        raise ObservationEventError("RUN_STATE_RECORD_INVALID")
     if not isinstance(source_repository, str) or not source_repository.strip():
         raise ObservationEventError("SOURCE_REPOSITORY_REQUIRED")
     if not isinstance(source_sha, str) or not _SHA40.fullmatch(source_sha):
         raise ObservationEventError("SOURCE_SHA_INVALID")
     if not isinstance(runtime_epoch, str) or not runtime_epoch.strip():
         raise ObservationEventError("RUNTIME_EPOCH_REQUIRED")
+
+    if run_state.get("schema_id") == "gwc.universal-run.run-state.v2":
+        return _build_native_genesis_event(
+            run_state,
+            source_repository=source_repository,
+            source_sha=source_sha,
+            runtime_epoch=runtime_epoch,
+            node_id=node_id,
+        )
+    if not verify_run_state_record(run_state):
+        raise ObservationEventError("RUN_STATE_RECORD_INVALID")
 
     occurred_at = run_state.get("created_at")
     if not isinstance(occurred_at, str) or not occurred_at.strip():
@@ -101,6 +112,88 @@ def build_observation_event(
         },
         "source_digest": "sha256:" + source_digest_value,
     }
+
+
+def _build_native_genesis_event(
+    state: Mapping[str, Any],
+    *,
+    source_repository: str,
+    source_sha: str,
+    runtime_epoch: str,
+    node_id: str | None,
+) -> dict[str, Any]:
+    provenance = state.get("bootstrap_provenance")
+    digest = state.get("state_digest")
+    if (
+        state.get("schema_version") != 2
+        or state.get("sequence") != 1
+        or state.get("active_gate") != "UR.G0"
+        or state.get("terminal_state") != "OPEN"
+        or state.get("runtime_epoch") != runtime_epoch
+        or not isinstance(provenance, Mapping)
+        or provenance.get("kind") != "ABSENT_NATIVE_STATE_GENESIS"
+        or not provenance.get("created_at")
+        or not state.get("run_id")
+        or digest != canonical_digest({k: v for k, v in state.items() if k != "state_digest"})
+    ):
+        raise ObservationEventError("NATIVE_GENESIS_INVALID")
+    execution = state.get("execution_refs")
+    if not isinstance(execution, Mapping) or execution.get("candidate_sha") != source_sha:
+        raise ObservationEventError("NATIVE_GENESIS_SOURCE_MISMATCH")
+
+    return {
+        "schema_id": SCHEMA_ID,
+        "schema_version": SCHEMA_VERSION,
+        "event_id": f"{state['run_id']}:native-genesis",
+        "run_id": state["run_id"],
+        "sequence": 1,
+        "occurred_at": provenance["created_at"],
+        "source": {"system": "gwc", "repository": source_repository, "sha": source_sha},
+        "runtime": {
+            "epoch": runtime_epoch,
+            "profile": dict(UNIVERSAL_PROFILE),
+            "gate": "UR.G0",
+            "state": "ACTIVE",
+            "node_id": node_id,
+            "typed_next": state.get("typed_next"),
+        },
+        "event_type": "RUN_CREATED",
+        "outcome": "ACTIVE",
+        "actor": copy.deepcopy(provenance["created_by"]),
+        "authority_ref": None,
+        "evidence_refs": [provenance["execution_plan_ref"]],
+        "payload": {
+            "runtime_plan_digest": state["runtime_plan_digest"],
+            "node_allocation_ref": state["node_allocation_ref"],
+            "terminal_state": state["terminal_state"],
+        },
+        "source_digest": digest,
+    }
+
+
+def _controller_gate_state(transition: Mapping[str, Any], gate: str) -> str:
+    edge = transition.get("kernel_transition_receipt")
+    if not isinstance(edge, Mapping):
+        raise ObservationEventError("CONTROLLER_KERNEL_TRANSITION_REQUIRED")
+    try:
+        verified = evaluate_transition(
+            profile=edge["lifecycle_profile"],
+            current_gate=edge["current_gate"],
+            current_state=edge["current_state"],
+            action=edge["action"],
+            explicit_outcome=edge.get("explicit_outcome"),
+        ).receipt
+    except (KeyError, LifecycleStateMachineError) as exc:
+        raise ObservationEventError("CONTROLLER_KERNEL_TRANSITION_INVALID") from exc
+    if (
+        edge.get("transition_digest") != verified["transition_digest"]
+        or edge.get("next_state") != verified["next_state"]
+        or edge.get("current_gate") != transition.get("from_gate")
+        or edge.get("next_gate") != gate
+        or transition.get("to_gate") != gate
+    ):
+        raise ObservationEventError("CONTROLLER_KERNEL_TRANSITION_MISMATCH")
+    return verified["next_state"]
 
 
 def observation_event_digest(event: Mapping[str, Any]) -> str:
@@ -162,6 +255,7 @@ def build_controller_decision_observation_event(
     gate = successor.get("active_gate")
     if not isinstance(gate, str) or not gate:
         raise ObservationEventError("CONTROLLER_ACTIVE_GATE_REQUIRED")
+    state = _controller_gate_state(transition, gate)
     evidence_refs = [transition_ref, str(transition_digest)]
     consumed = decision.get("consumed_receipt_digest")
     if isinstance(consumed, str) and consumed:
@@ -179,12 +273,12 @@ def build_controller_decision_observation_event(
             "epoch": runtime_epoch,
             "profile": {"id": "gwc.universal-run.v2", "version": 2},
             "gate": gate,
-            "state": "ACTIVE",
+            "state": state,
             "node_id": node_id,
             "typed_next": successor.get("typed_next"),
         },
         "event_type": "RUN_STATE_CHANGED",
-        "outcome": "ACTIVE",
+        "outcome": state,
         "actor": {"type": "controller", "id": "UniversalController"},
         "authority_ref": None,
         "evidence_refs": evidence_refs,
@@ -195,6 +289,7 @@ def build_controller_decision_observation_event(
             "to_gate": transition.get("to_gate"),
             "successor_state_digest": successor["state_digest"],
             "next_owner": successor.get("next_owner"),
+            "terminal_state": successor.get("terminal_state"),
             "gate_advanced": decision.get("gate_advanced"),
             "idempotent_replay": decision.get("idempotent_replay"),
         },

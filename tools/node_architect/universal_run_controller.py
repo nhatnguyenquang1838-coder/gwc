@@ -258,6 +258,7 @@ class UniversalController:
 
     def assign_current_action(self) -> dict[str, Any]:
         """Return one typed action owned by the current native RunState actor."""
+        _require(self.run_state.get("terminal_state", "OPEN") == "OPEN", "RUN_STATE_TERMINAL")
         gate = str(self.run_state["active_gate"])
         action = Q0_ACTIONS[gate]
         owner = self.run_state.get("next_owner")
@@ -732,6 +733,10 @@ class UniversalController:
             else "CONTINUE_UNIVERSAL_LANE_REMEDIATION"
         )
         next_owner = "EXECUTOR" if successor["active_gate"] in {"UR.G2", "UR.G3"} else "CONTROLLER"
+        if gate == "UR.G6":
+            successor["terminal_state"] = "ACCEPTED"
+            successor["evidence_gap"] = []
+            typed_next = "TERMINAL"
         successor["typed_next"] = typed_next
         successor["next_owner"] = next_owner
         transition_ref = transition_receipt_ref or (
@@ -797,7 +802,7 @@ class UniversalController:
             "next_gate": successor["active_gate"],
             "next_owner": next_owner,
             "typed_next": typed_next,
-            "gate_advanced": True,
+            "gate_advanced": successor["active_gate"] != gate,
             "idempotent_replay": False,
             "consumed_receipt_digest": local_receipt["receipt_digest"],
             "controller_local_completion_receipt": local_receipt,
