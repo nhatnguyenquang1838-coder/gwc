@@ -8,7 +8,7 @@ import pytest
 
 def _inputs():
     root = Path(__file__).resolve().parents[1]
-    plan = json.loads((root / "core/node-architect/scrum781-q0-controlled-failure-execution-plan-r3.json").read_text())
+    plan = json.loads((root / "core/node-architect/scrum781-q0-controlled-failure-execution-plan-r3.json").read_text(encoding="utf-8"))
     plan["run_id"] = "scrum781-q0-unit-bootstrap"
     plan["branch"] = "fix/SCRUM-781-q0-unit-bootstrap"
     return dict(execution_plan=plan, execution_plan_ref="unit:verified-execution-plan",
@@ -106,3 +106,85 @@ def test_bootstrap_observation_runs_after_materialization(tmp_path, monkeypatch)
     assert seen["run_state"]["sequence"] == 1
     assert seen["run_state"]["active_gate"] == "UR.G0"
     assert result["observation_projection"]["status"] == "OBSERVED"
+
+
+def test_native_genesis_enters_observation_outbox_with_source_identity(tmp_path, monkeypatch):
+    from tools.node_architect import observation_publisher
+
+    def receiver_offline(*args, **kwargs):
+        raise observation_publisher.DwoTransportError("offline")
+
+    monkeypatch.setattr(observation_publisher, "send_event", receiver_offline)
+    from tools.node_architect.q0_native_bootstrap import build_native_q0_bootstrap, materialize_native_q0_bootstrap
+
+    for key, value in {
+        "GWC_DWO_OBSERVATION_ENDPOINT": "https://dwo.invalid/ingest",
+        "GWC_DWO_MACHINE_SECRET": "x" * 32,
+        "GWC_DWO_KEY_ID": "unit-key",
+        "GWC_DWO_SOURCE_ID": "unit-source",
+        "GWC_DWO_OUTBOX_PATH": str(tmp_path / "outbox.sqlite"),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    binding = build_native_q0_bootstrap(**_inputs())
+    path = tmp_path / "genesis.json"
+    projection = materialize_native_q0_bootstrap(binding=binding, path=path)["observation_projection"]
+    assert projection["status"] == "QUEUED"
+    event = projection["event"]
+    assert event["event_type"] == "RUN_CREATED"
+    assert event["sequence"] == 1
+    assert event["runtime"]["gate"] == "UR.G0"
+    assert event["runtime"]["node_id"] == "q0.qualification-campaign"
+    assert event["source_digest"] == binding["run_state"]["state_digest"]
+    assert event["source"]["sha"] == _inputs()["candidate_sha"]
+    repeated = materialize_native_q0_bootstrap(binding=binding, path=path)["observation_projection"]
+    assert repeated["event"] == event
+
+
+def test_controller_closes_g6_without_advancing_past_final_gate(monkeypatch):
+    from test_q0_universal_qualification import _acceptance, _cert_inputs
+    from tools.node_architect.observation_event import build_controller_decision_observation_event
+    from tools.node_architect.q0_native_bootstrap import build_native_q0_bootstrap
+    from tools.node_architect.q0_qualification import certify_q0_runtime, create_q0_accepted_handoff
+    from tools.node_architect.universal_run_controller import UniversalController, UniversalControllerError, _digest
+
+    cert_inputs = _cert_inputs()
+    inputs = _inputs()
+    inputs["execution_plan"]["run_id"] = cert_inputs["run_id"]
+    inputs["candidate_sha"] = cert_inputs["candidate_sha"]
+    binding = build_native_q0_bootstrap(**inputs)
+    state = binding["run_state"]
+    state.update(sequence=7, active_gate="UR.G6", next_owner="CONTROLLER",
+                 typed_next="CONTINUE_UNIVERSAL_LANE_REMEDIATION")
+    state["state_digest"] = _digest(state, "state_digest")
+    controller = UniversalController.from_manifest(profile=binding["profile"], manifest=binding)
+    controller.assign_current_action()
+
+    monkeypatch.setattr("tools.node_architect.q0_qualification.verify_native_load_proof", lambda *_a, **_k: True)
+    cert = certify_q0_runtime(**cert_inputs)
+    acceptance = _acceptance(cert)["acceptance"]
+    bundle = create_q0_accepted_handoff(certification=cert, acceptance=acceptance,
+                                       created_at="2026-10-02T14:03:00Z")
+    evidence = {
+        "Q0_ACCEPTANCE_RECEIPT": bundle["acceptance"],
+        "CLOSURE_RECEIPT": bundle["closure"],
+        "HANDOFF_RECEIPT": bundle["handoff"],
+    }
+    decision = controller.complete_controller_owned_gate(evidence=evidence)
+    assert decision["gate_advanced"] is False
+    assert decision["typed_next"] == "TERMINAL"
+    assert controller.run_state["sequence"] == 8
+    assert controller.run_state["terminal_state"] == "ACCEPTED"
+    with pytest.raises(UniversalControllerError, match="RUN_STATE_TERMINAL"):
+        controller.assign_current_action()
+    assert controller.complete_controller_owned_gate(evidence=evidence, expected_sequence=7)["idempotent_replay"]
+
+    event = build_controller_decision_observation_event(
+        decision, source_repository=inputs["execution_plan"]["source_repo"],
+        source_sha=inputs["candidate_sha"], runtime_epoch=binding["profile"]["runtime_epoch"],
+        emitted_at="2026-10-02T14:03:00Z",
+    )
+    assert event["runtime"]["gate"] == "UR.G6"
+    assert event["runtime"]["state"] == "PASSED"
+    assert event["payload"]["terminal_state"] == "ACCEPTED"
+    assert event["authority_ref"] is None

@@ -1,3 +1,7 @@
+import pytest
+
+from tools.node_architect.universal_run_lifecycle import evaluate_transition
+from tools.node_architect.universal_run_kernel import UNIVERSAL_PROFILE
 from tools.node_architect.observation_event import (
     build_controller_decision_observation_event,
     canonical_digest,
@@ -5,13 +9,16 @@ from tools.node_architect.observation_event import (
 from tools.node_architect import observation_publisher
 
 
-def _decision():
+def _decision(*, gate="UR.G0", state="PASSED", action="ADVANCE"):
+    edge = evaluate_transition(
+        profile=UNIVERSAL_PROFILE, current_gate=gate, current_state=state, action=action,
+    ).receipt
     successor = {
         "schema_id": "gwc.universal-run.run-state.v2",
         "schema_version": 2,
         "run_id": "R2",
         "sequence": 2,
-        "active_gate": "UR.G1",
+        "active_gate": edge["next_gate"],
         "typed_next": "CONTINUE_UNIVERSAL_LANE_REMEDIATION",
         "next_owner": "CONTROLLER",
         "runtime_epoch": "UNIVERSAL_V2_DEVELOPMENT",
@@ -23,15 +30,15 @@ def _decision():
         "run_id": "R2",
         "runtime_plan_digest": "sha256:" + "1" * 64,
         "candidate_sha": "2" * 40,
-        "from_gate": "UR.G0",
-        "to_gate": "UR.G1",
+        "from_gate": gate,
+        "to_gate": edge["next_gate"],
         "transition_ref": "R2:transition:1-2",
         "pre_state": {"sequence": 1, "state_digest": "sha256:" + "3" * 64},
         "consumed_receipt_digest": "sha256:" + "4" * 64,
         "idempotency_key": "evt:1",
         "post_state": {"sequence": 2, "state_digest": successor["state_digest"]},
         "kernel_completion_receipt": {},
-        "kernel_transition_receipt": {},
+        "kernel_transition_receipt": edge,
         "authority_granted": False,
         "executed_effects": [],
     }
@@ -141,3 +148,25 @@ def test_restart_drainer_uses_runtime_config_without_authority(monkeypatch, tmp_
     assert result["status"] == "DRAINED"
     assert result["authority_granted"] is False
     assert result["executed_effects"] == []
+
+
+@pytest.mark.parametrize(
+    "gate,current_state,action,expected",
+    [
+        ("UR.G5", "PASSED", "ADVANCE", "ACTIVE"),
+        ("UR.G2", "ACTIVE", "WAIT", "WAITING"),
+        ("UR.G2", "ACTIVE", "FAIL", "FAILED"),
+        ("UR.G6", "ACTIVE", "COMPLETE", "PASSED"),
+    ],
+)
+def test_controller_projection_preserves_kernel_outcome(gate, current_state, action, expected):
+    event = build_controller_decision_observation_event(
+        _decision(gate=gate, state=current_state, action=action),
+        source_repository="nhatnguyenquang1838-coder/gwc",
+        source_sha="2" * 40,
+        runtime_epoch="UNIVERSAL_V2_DEVELOPMENT",
+        emitted_at="2026-11-03T08:30:00Z",
+    )
+    assert event["runtime"]["state"] == expected
+    assert event["outcome"] == expected
+    assert event["authority_ref"] is None

@@ -407,6 +407,8 @@ def complete_q0_gate(
         _require(isinstance(handoff, Mapping) and handoff.get("artifact_type") == "handoff-receipt" and handoff.get("target") == LOGIN_TARGET and handoff.get("status") == "Q0_ACCEPTED_AUTONOMOUS_HANDOFF" and _verify_seal(handoff, "receipt_digest"), "HANDOFF_RECEIPT_REQUIRED")
         _require(closure.get("acceptance_receipt_ref") == acceptance.get("receipt_digest") and handoff.get("acceptance_receipt_ref") == acceptance.get("receipt_digest") and handoff.get("closure_receipt_ref") == closure.get("receipt_digest"), "Q0_G6_RECEIPT_BINDING_MISMATCH")
         _require(acceptance.get("certified_q0_sha") == handoff.get("certified_q0_sha") and acceptance.get("run_id") == closure.get("run_id") == handoff.get("run_id"), "Q0_G6_RECEIPT_BINDING_MISMATCH")
+        _require(run_id is None or acceptance.get("run_id") == run_id, "Q0_G6_RUN_MISMATCH")
+        _require(candidate_sha is None or acceptance.get("certified_q0_sha") == candidate_sha, "Q0_G6_SHA_MISMATCH")
         return {"gate": gate, "gate_state": "PASSED", "evidence_kind": list(required)}
     reason = {
         "UR.G0": "UNDERSTANDING_RECEIPT_REQUIRED",
@@ -678,7 +680,8 @@ def advance_qualification_gate(
         action="COMPLETE", explicit_outcome=outcome,
     ).to_dict()
     passed_state = completed["outcome"]["next_state"]
-    advanced = evaluate_transition(
+    # G6 completes in place; all earlier gates advance to the next position.
+    advanced = completed if gate == Q0_ACCEPTANCE_GATE else evaluate_transition(
         profile=UNIVERSAL_PROFILE, current_gate=gate, current_state=passed_state,
         action="ADVANCE",
     ).to_dict()

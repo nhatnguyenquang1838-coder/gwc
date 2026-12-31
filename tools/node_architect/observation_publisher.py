@@ -284,6 +284,7 @@ def publish_run_state(
     key_id: str,
     worker_id: str,
     source_id: str = "gwc-main",
+    node_id: str | None = None,
     delivery_generation: int = 1,
     destination_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -293,6 +294,7 @@ def publish_run_state(
         source_repository=source_repository,
         source_sha=source_sha,
         runtime_epoch=runtime_epoch,
+        node_id=node_id,
     )
     return _publish_event(
         outbox_path=outbox_path,
@@ -416,6 +418,7 @@ def observe_run_state_from_env(
             key_id=values["key_id"],
             worker_id="dwo-observer:" + str(run_state.get("run_id", "unknown")),
             source_id=values["source_id"],
+            node_id=node_id,
         )
     except Exception as exc:
         return {

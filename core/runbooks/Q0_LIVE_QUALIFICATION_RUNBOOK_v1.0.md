@@ -143,7 +143,7 @@ When no genuine runtime defect is observed, qualification MUST continue on the s
 
 ### Sealed replay provenance and subject distinction
 
-New Q0 certification receipts use schema version `1.1` and require a
+New Q0 certification receipts use schema version `1.2` and require a
 digest-sealed `replay_provenance` object. Its `subject` distinguishes
 `ORIGINAL_DWO` from `APPROVED_DISTINCT_CONTROLLED`; every provenance record
 also identifies a non-empty scenario, observed prestate, observed error, and
@@ -173,9 +173,9 @@ may be supported by deterministic contract/regression evidence without claiming
 an incident occurred. `INJECTED_FAULT_RESILIENCE` remains non-certifying as
 genuine self-fix evidence and MUST NOT be used merely to manufacture a RED path.
 
-The verifier supports sealed schema versions `1.0` and `1.1`. Historical `1.0`
-receipts remain verifiable without provenance; a `1.1` receipt must include
-valid provenance. Unknown schema versions, stale qualification-profile
+The verifier supports sealed schema versions `1.0`, `1.1`, and `1.2`. Historical
+`1.0` receipts remain verifiable without provenance. Versions `1.1` and `1.2`
+require valid replay provenance. The safe-forward path requires `1.2`. Unknown schema versions, stale qualification-profile
 digests, runtime identity drift, and load-proof identity mismatch are rejected.
 
 If the old failure persists for the same root cause, continue the same defect branch. If a new independent defect appears after successful advance, accept the current fix first and open a new defect branch from the accepted SHA.
